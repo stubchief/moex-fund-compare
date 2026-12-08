@@ -1,88 +1,117 @@
+"""
+ingestion/fetch_all_prices.py
+
+Loads daily prices for every fund in the latest registry snapshot.
+
+Per fund it loads whatever is missing:
+  * a fund with no data: everything from the fallback start date;
+  * forward: from the day after the latest loaded date up to yesterday;
+  * backward: from the fallback start date up to the day before the earliest loaded date.
+    The backward range is clipped to the dates MOEX has history for, so it costs no history
+    requests once a fund is complete, and it repairs funds whose early history is missing.
+
+The script exits with a non-zero code when more than MAX_FAILURE_RATIO of the
+funds failed (default 10%), so the Airflow task goes red instead of silently
+publishing partial data. Individual failures are always logged.
+
+Environment variables:
+    DATABASE_URL
+    MAX_FAILURE_RATIO   share of funds allowed to fail (default 0.1)
+"""
+
+import logging
 import os
 import sys
-import logging
-import psycopg2
-from datetime import datetime, timedelta
-from moex import fetch_fund_prices
+from datetime import date, timedelta
+from typing import List, Optional, Tuple
+
+import db
+from moex import fetch_fund_price_ranges
 
 logger = logging.getLogger(__name__)
 
-def fetch_prices_for_all_registered_funds(fallback_start_date: str = "2018-01-01") -> None:
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url:
+
+def plan_ranges(
+    first_loaded: Optional[date],
+    last_loaded: Optional[date],
+    yesterday: date,
+    fallback_start: str,
+) -> List[Tuple[str, str]]:
+    """
+    Date ranges (from, till) to request for one fund. The newest day MOEX can have is
+    yesterday. Ranges may be empty or reach before the fund was listed: the caller clips
+    them to the history each board really has.
+    """
+    if first_loaded is None or last_loaded is None:
+        return [(fallback_start, str(yesterday))]
+
+    ranges: List[Tuple[str, str]] = []
+    if str(first_loaded) > fallback_start:
+        ranges.append((fallback_start, str(first_loaded - timedelta(days=1))))
+    forward_start = last_loaded + timedelta(days=1)
+    if forward_start <= yesterday:
+        ranges.append((str(forward_start), str(yesterday)))
+    return ranges
+
+
+def too_many_failures(failed: int, total: int, max_ratio: float) -> bool:
+    return total > 0 and failed / total > max_ratio
+
+
+def load_registry() -> List[str]:
+    """Tickers of the funds in the latest registry snapshot."""
+    with db.connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT secid
+            FROM raw.fund_info
+            WHERE secid IS NOT NULL
+              AND ingested_at = (SELECT MAX(ingested_at) FROM raw.fund_info)
+            ORDER BY secid
+            """
+        )
+        return [row[0].strip().upper() for row in cur.fetchall()]
+
+
+def fetch_prices_for_all_registered_funds(fallback_start_date: str = "2018-01-01") -> int:
+    """Returns the number of failed funds. Raises SystemExit on fatal problems."""
+    if not os.environ.get("DATABASE_URL"):
         logger.error("DATABASE_URL environment variable is missing.")
         sys.exit(1)
 
-    try:
-        conn = psycopg2.connect(database_url)
-        cur = conn.cursor()
-    except psycopg2.Error as e:
-        logger.error("Failed to connect to the database: %s", e)
-        sys.exit(1)
-    
-    try:
-        cur.execute("SELECT DISTINCT secid FROM raw.fund_info WHERE secid IS NOT NULL;")
-        tickers = [row[0] for row in cur.fetchall()]
-    except psycopg2.Error as e:
-        logger.error("Failed to query raw.fund_info: %s", e)
-        cur.close()
-        conn.close()
+    db.ensure_schema()
+    funds = load_registry()
+    if not funds:
+        logger.error("No funds in raw.fund_info - run `moex.py fund-list` first.")
         sys.exit(1)
 
-    total_funds = len(tickers)
-    if total_funds == 0:
-        logger.warning("No tickers found in raw.fund_info. Registry might be empty.")
-        cur.close()
-        conn.close()
-        return
-        
-    logger.info("Found %d funds in registry. Starting sync...", total_funds)
-    success_count = 0
-    
-    for index, ticker in enumerate(tickers, start=1):
-        clean_ticker = str(ticker).strip().upper()
-        
-        try:
-            cur.execute(
-                "SELECT MAX(tradedate) FROM raw.fund_prices WHERE UPPER(secid) = %s;", 
-                (clean_ticker,)
-            )
-            max_date_row = cur.fetchone()
-            
-            if max_date_row and max_date_row[0]:
-                last_db_date = max_date_row[0]
-                
-                if isinstance(last_db_date, str):
-                    last_db_date = datetime.strptime(last_db_date.split()[0], "%Y-%m-%d").date()
-                
-                target_start_date = (last_db_date + timedelta(days=1)).strftime("%Y-%m-%d")
-                mode_desc = f"INCREMENTAL from {target_start_date}"
-            else:
-                target_start_date = fallback_start_date
-                mode_desc = f"FULL BACKFILL from {target_start_date}"
-                
-        except psycopg2.Error as e:
-            logger.error("Database error tracking checkpoint for %s: %s. Skipping.", clean_ticker, e)
-            continue
+    max_ratio = float(os.environ.get("MAX_FAILURE_RATIO", "0.1"))
+    yesterday = date.today() - timedelta(days=1)
+    total = len(funds)
+    failed: List[str] = []
 
-        today_str = datetime.today().strftime("%Y-%m-%d")
-        if target_start_date > today_str:
-            logger.info("[%d/%d] Asset %s is up to date.", index, total_funds, clean_ticker)
-            success_count += 1
-            continue
-
-        logger.info("[%d/%d] Processing %s in %s mode", index, total_funds, clean_ticker, mode_desc)
-        
+    logger.info("Found %d funds in registry. Starting sync...", total)
+    for index, ticker in enumerate(funds, start=1):
         try:
-            rows_written = fetch_fund_prices(clean_ticker, from_date=target_start_date)
-            logger.info("Processed %s. Loaded %d rows.", clean_ticker, rows_written)
-            success_count += 1
-        except Exception as e:
-            logger.error("Failed to fetch data for %s: %s", clean_ticker, e)
-            
-    cur.close()
-    conn.close()
-    logger.info("Pipeline sync cycle completed. Updated %d/%d targets.", success_count, total_funds)
+            first, last = db.trade_date_range("raw.fund_prices", ticker)
+            ranges = plan_ranges(first, last, yesterday, fallback_start_date)
+            if not ranges:
+                logger.info("[%d/%d] %s is up to date.", index, total, ticker)
+                continue
+            rows = fetch_fund_price_ranges(ticker, ranges)
+            logger.info("[%d/%d] %s: %d new rows", index, total, ticker, rows)
+        except Exception as e:  # noqa: BLE001 - one broken fund must not stop the others
+            logger.error("[%d/%d] %s failed: %s", index, total, ticker, e)
+            failed.append(ticker)
+
+    logger.info("Sync finished: %d/%d funds ok.", total - len(failed), total)
+    if failed:
+        logger.error("Failed funds: %s", ", ".join(failed))
+    if too_many_failures(len(failed), total, max_ratio):
+        logger.error("Failure ratio above %.0f%% - failing the task.", max_ratio * 100)
+        sys.exit(1)
+    return len(failed)
+
 
 if __name__ == "__main__":
     logging.basicConfig(

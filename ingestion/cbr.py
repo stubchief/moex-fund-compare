@@ -4,34 +4,34 @@ ingestion/cbr.py
 Fetches monthly macroeconomic data (Inflation YoY and Key Rate)
 from the CBR SOAP Web Service and writes it to the raw schema in PostgreSQL.
 
-One public function:
+Public function:
     fetch_cbr_macro(from_date, to_date) - monthly macro indicators
 
-Dependencies: requests, psycopg2-binary
+The result is a snapshot: raw.cbr_macro is replaced in a single transaction,
+so re-runs never create duplicates and CBR revisions are picked up.
+
 Environment variables: DATABASE_URL
 """
 
 import logging
-import os
 import time
-from datetime import date
-from typing import Optional
 import xml.etree.ElementTree as ET
+from datetime import date
+from typing import List, Optional, Tuple
 
-import psycopg2
-import psycopg2.extras
 import requests
+
+import db
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
 SOAP_URL = "https://www.cbr.ru/secinfo/secinfo.asmx"
 SOAP_ACTION = "http://web.cbr.ru/InflationXML"
 
 MAX_RETRIES = 3
 RETRY_DELAY = 5
+
+CBR_COLUMNS = ("period", "key_rate", "inflation_yoy", "target_inflation")
 
 SOAP_BODY_TEMPLATE = """<?xml version="1.0" encoding="utf-8"?>
 <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
@@ -44,12 +44,8 @@ SOAP_BODY_TEMPLATE = """<?xml version="1.0" encoding="utf-8"?>
 </soap:Envelope>"""
 
 
-# ---------------------------------------------------------------------------
-# HTTP & DB clients
-# ---------------------------------------------------------------------------
-
 def _post_soap(from_date: str, to_date: str) -> str:
-    """Sends a POST request to CBR SOAP API with retries. Returns raw XML text."""
+    """Sends a POST request to the CBR SOAP API with retries. Returns raw XML text."""
     body = SOAP_BODY_TEMPLATE.format(from_date=from_date, to_date=to_date)
     headers = {
         "Content-Type": "text/xml; charset=utf-8",
@@ -66,110 +62,91 @@ def _post_soap(from_date: str, to_date: str) -> str:
             return response.text
         except requests.RequestException as e:
             logger.warning("Attempt %d/%d failed: %s", attempt, MAX_RETRIES, e)
-            if attempt < MAX_RETRIES:
-                time.sleep(RETRY_DELAY)
-            else:
+            if attempt == MAX_RETRIES:
                 raise
-
-
-def _get_connection():
-    return psycopg2.connect(os.environ["DATABASE_URL"])
+            time.sleep(RETRY_DELAY * attempt)
+    raise RuntimeError("unreachable")  # pragma: no cover
 
 
 def _normalize_period(dts_str: str) -> str:
     """Converts 'MM.YYYY' (e.g. '01.2024') to ISO date 'YYYY-MM-01'."""
-    month, year = dts_str.split(".")
-    return f"{year}-{month}-01"
+    month, year = dts_str.strip().split(".")
+    return f"{year}-{int(month):02d}-01"
 
 
-# ---------------------------------------------------------------------------
-# Core ingestion function
-# ---------------------------------------------------------------------------
+def _local(tag: str) -> str:
+    """Tag name without the XML namespace: '{ns}RI' -> 'RI'."""
+    return tag.rsplit("}", 1)[-1]
 
-def fetch_cbr_macro(
-    from_date: str = "2018-01-01",
-    to_date: Optional[str] = None,
-) -> int:
+
+def _child_text(node: ET.Element, name: str) -> Optional[str]:
+    for child in node:
+        if _local(child.tag) == name and child.text and child.text.strip():
+            return child.text.strip()
+    return None
+
+
+def parse_macro_xml(raw_xml: str) -> List[Tuple[str, Optional[str], Optional[str], Optional[str]]]:
     """
-    Fetches monthly Key Rate, Inflation (YoY), and Target Inflation from CBR.
-
-    infVal is year-over-year annual inflation (%), e.g. 7.44 = +7.44% vs same
-    month last year. This is the standard Rosstat CPI series as published by CBR.
-
-    No pagination - CBR returns the full date range in one response.
-    Duplicates from re-runs are handled in dbt staging.
-
-    Args:
-        from_date: Start date 'YYYY-MM-DD'. Defaults to '2018-01-01'.
-        to_date:   End date 'YYYY-MM-DD'. Defaults to today.
-
-    Returns:
-        Number of rows written.
+    Extracts (period, key_rate, inflation_yoy, target_inflation) tuples from a
+    SOAP response. Namespace-agnostic: works whether the payload elements
+    carry the CBR namespace or not.
     """
-    if to_date is None:
-        to_date = str(date.today())
+    root = ET.fromstring(raw_xml)
+
+    result_node = next(
+        (el for el in root.iter() if _local(el.tag) == "InflationXMLResult"), None
+    )
+    if result_node is None:
+        logger.warning("InflationXMLResult node not found in response")
+        return []
+
+    records = []
+    for ri in result_node.iter():
+        if _local(ri.tag) != "RI":
+            continue
+        period = _child_text(ri, "DTS")
+        if period is None:
+            continue
+        records.append((
+            _normalize_period(period),
+            _child_text(ri, "KeyRate"),
+            _child_text(ri, "infVal"),
+            _child_text(ri, "AimVal"),
+        ))
+    return records
+
+
+def fetch_cbr_macro(from_date: str = "2018-01-01", to_date: Optional[str] = None) -> int:
+    """
+    Fetches monthly Key Rate, Inflation (YoY) and Target Inflation from CBR.
+
+    infVal is year-over-year inflation (%), e.g. 7.44 = +7.44% vs the same
+    month last year. CBR returns the whole range in one response (no paging).
+
+    Returns the number of rows written.
+    """
+    to_date = to_date or str(date.today())
 
     logger.info("Fetching CBR macro indicators from %s to %s", from_date, to_date)
     raw_xml = _post_soap(from_date, to_date)
 
     try:
-        root = ET.fromstring(raw_xml)
+        records = parse_macro_xml(raw_xml)
     except ET.ParseError as e:
         logger.error("Failed to parse SOAP XML response: %s", e)
         raise
-
-    namespaces = {
-        "soap": "http://schemas.xmlsoap.org/soap/envelope/",
-        "cbr":  "http://web.cbr.ru/",
-    }
-
-    result_node = root.find(".//cbr:InflationXMLResult", namespaces)
-    if result_node is None:
-        logger.warning("InflationXMLResult node not found in response")
-        return 0
-
-    records = []
-    for ri in result_node.findall(".//RI"):
-        dts      = ri.find("DTS")
-        key_rate = ri.find("KeyRate")
-        inf_val  = ri.find("infVal")
-        aim_val  = ri.find("AimVal")
-
-        if dts is None or dts.text is None:
-            continue
-
-        records.append((
-            _normalize_period(dts.text.strip()),
-            key_rate.text.strip() if key_rate is not None and key_rate.text else None,
-            inf_val.text.strip()  if inf_val  is not None and inf_val.text  else None,
-            aim_val.text.strip()  if aim_val  is not None and aim_val.text  else None,
-        ))
 
     if not records:
         logger.warning("cbr_macro: no records extracted from response")
         return 0
 
-    with _get_connection() as conn:
-        with conn.cursor() as cur:
-            psycopg2.extras.execute_values(
-                cur,
-                """
-                INSERT INTO raw.cbr_macro (period, key_rate, inflation_yoy, target_inflation)
-                VALUES %s
-                """,
-                records,
-            )
-        conn.commit()
-
-    logger.info("cbr_macro: wrote %d rows", len(records))
-    return len(records)
+    written = db.replace_rows("raw.cbr_macro", CBR_COLUMNS, records)
+    logger.info("cbr_macro: wrote %d rows", written)
+    return written
 
 
-# ---------------------------------------------------------------------------
-# CLI - for local testing and manual backfills
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
+def main() -> None:
     import argparse
 
     logging.basicConfig(
@@ -185,7 +162,11 @@ if __name__ == "__main__":
     p.add_argument("--to-date", default=None)
 
     args = parser.parse_args()
+    db.ensure_schema()
 
     if args.command == "macro":
-        n = fetch_cbr_macro(args.from_date, args.to_date)
-        print(f"Done: {n} rows")
+        print(f"Done: {fetch_cbr_macro(args.from_date, args.to_date)} rows")
+
+
+if __name__ == "__main__":
+    main()

@@ -307,7 +307,7 @@
             <!-- Toggle options -->
             <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:#718096; cursor:pointer;">
                 <input type="checkbox" id="show-index" checked style="accent-color: #63b3ed;">
-                IMOEX
+                IMOEX (полная доходность)
             </label>
             <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:#718096; cursor:pointer;">
                 <input type="checkbox" id="show-inflation" checked style="accent-color: #f6ad55;">
@@ -399,6 +399,19 @@
         // ---------------------------------------------------------------------------
         // State
         // ---------------------------------------------------------------------------
+        const esc = v => String(v ?? '').replace(/[&<>"']/g, c => (
+            { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+        async function getJson(url) {
+            const res = await fetch(url);
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                const detail = Array.isArray(err.detail) ? 'Некорректные параметры запроса' : err.detail;
+                throw new Error(detail || `Ошибка запроса (${res.status})`);
+            }
+            return res.json();
+        }
+
         let allFunds = [];
         let activeTickers = [];
         let currentMonths = 3;
@@ -428,8 +441,7 @@
         // Load fund reference list
         // ---------------------------------------------------------------------------
         async function loadFunds() {
-            const res = await fetch('/api/funds');
-            allFunds = await res.json();
+            allFunds = await getJson('/api/funds');
         }
 
         // ---------------------------------------------------------------------------
@@ -452,8 +464,7 @@
         // ---------------------------------------------------------------------------
         async function loadTopFunds(months) {
             const params = new URLSearchParams({ months: months || 12, limit: 10 });
-            const res = await fetch(`/api/top-funds?${params}`);
-            const data = await res.json();
+            const data = await getJson(`/api/top-funds?${params}`);
 
             currentTopFunds = data; // Кэшируем полученный топ
 
@@ -491,8 +502,7 @@
                 params.set('from', from.toISOString().slice(0, 10));
             }
 
-            const res = await fetch(`/api/performance?${params}`);
-            const data = await res.json();
+            const data = await getJson(`/api/performance?${params}`);
 
             // Build cumulative return series per ticker
             const months = [...new Set(data.funds.map(r => r.report_month))].sort();
@@ -535,7 +545,7 @@
                     return +((cumulative - 1) * 100).toFixed(2);
                 });
                 datasets.push({
-                    label: 'IMOEX',
+                    label: 'IMOEX TR',
                     data: values,
                     borderColor: 'rgba(255,255,255,0.25)',
                     backgroundColor: 'transparent',
@@ -639,14 +649,14 @@
             const rows = data.map(f => `
         <tr>
             <td>
-                <span class="mono" style="color:#c8d6e8;">${f.fund_ticker}</span>
-                <div style="font-size:11px; color:#4a5568; margin-top:2px; max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${f.fund_name || ''}</div>
+                <span class="mono" style="color:#c8d6e8;">${esc(f.fund_ticker)}${f.distributes_income ? ' *' : ''}</span>
+                <div style="font-size:11px; color:#4a5568; margin-top:2px; max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(f.fund_name)}</div>
             </td>
             <td class="mono">${fmt(f.cumulative_nominal)}</td>
             <td class="mono">${fmt(f.cumulative_real)}</td>
             <td>
                 <button class="btn" style="padding:3px 8px; font-size:11px;"
-                    onclick="toggleTicker('${f.fund_ticker}')">
+                    onclick="toggleTicker('${esc(f.fund_ticker)}')">
                     ${activeTickers.includes(f.fund_ticker) ? '✓' : '+'}
                 </button>
             </td>
@@ -663,6 +673,11 @@
             </tr></thead>
             <tbody>${rows}</tbody>
         </table>
+        <div style="padding:12px 20px; font-size:11px; color:#718096; line-height:1.5;">
+            Реальная доходность — после инфляции за тот же период.
+            Цена фонда считается полной доходностью (доход реинвестируется);
+            * — фонд выплачивает доход, его доходность по цене занижена.
+        </div>
     `;
         }
 
@@ -672,8 +687,8 @@
         function renderChips() {
             document.getElementById('ticker-chips').innerHTML = activeTickers.map(t => `
         <span class="ticker-chip">
-            ${t}
-            <span class="remove" onclick="removeTicker('${t}')">×</span>
+            ${esc(t)}
+            <span class="remove" onclick="removeTicker('${esc(t)}')">×</span>
         </span>
     `).join('');
         }
@@ -714,9 +729,9 @@
                 if (!matches.length) { list.style.display = 'none'; return; }
 
                 list.innerHTML = matches.map(f => `
-            <div class="autocomplete-item" onclick="selectTicker('${f.fund_ticker}')">
-                <span>${f.fund_ticker}</span>
-                <span class="name">${f.fund_name || ''}</span>
+            <div class="autocomplete-item" onclick="selectTicker('${esc(f.fund_ticker)}')">
+                <span>${esc(f.fund_ticker)}</span>
+                <span class="name">${esc(f.fund_name)}</span>
             </div>
         `).join('');
                 list.style.display = 'block';
@@ -774,15 +789,10 @@
 
             try {
                 const params = new URLSearchParams({ ticker, amount, from, to });
-                const res = await fetch(`/api/calculator?${params}`);
-                if (!res.ok) {
-                    const err = await res.json();
-                    throw new Error(err.detail || 'Ошибка запроса');
-                }
-                const data = await res.json();
+                const data = await getJson(`/api/calculator?${params}`);
 
                 const fmt = v => new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', maximumFractionDigits: 0 }).format(v);
-                const pct = v => `${v >= 0 ? '+' : ''}${(v * 100).toFixed(1)}%`;
+                const pct = v => v === null || v === undefined ? '—' : `${v >= 0 ? '+' : ''}${(v * 100).toFixed(1)}%`;
                 const cl = v => v >= 0 ? 'accent-green' : 'accent-red';
 
                 document.getElementById('result-nominal').className = `stat-value ${cl(data.cumulative_nominal)}`;
@@ -790,11 +800,14 @@
                 document.getElementById('result-nominal-pct').textContent = pct(data.cumulative_nominal);
 
                 document.getElementById('result-real').className = `stat-value ${cl(data.cumulative_real)}`;
-                document.getElementById('result-real').textContent = fmt(data.real_final_value);
+                document.getElementById('result-real').textContent = data.real_final_value === null ? '—' : fmt(data.real_final_value);
                 document.getElementById('result-real-pct').textContent = pct(data.cumulative_real);
 
+                const partial = data.months_count < data.months_requested
+                    ? ` (запрошено ${data.months_requested}: для остальных нет данных или инфляции)` : '';
                 document.getElementById('result-meta').textContent =
-                    `${ticker} · ${data.months_count} мес · ${from} — ${to}`;
+                    `${ticker} · ${data.months_count} мес${partial} · ${data.first_month.slice(0, 7)} — ${data.last_month.slice(0, 7)}`
+                    + (data.inflation_is_exact ? '' : ' · инфляция оценена по месяцам');
 
                 resEl.style.display = 'block';
             } catch (e) {

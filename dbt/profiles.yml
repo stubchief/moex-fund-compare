@@ -3,10 +3,10 @@ dbt:
   outputs:
     dev:
       type: postgres
-      host: postgres
+      host: "{{ env_var('POSTGRES_HOST', 'postgres') }}"
       port: 5432
       user: "{{ env_var('POSTGRES_USER') }}"
-      pass: "{{ env_var('POSTGRES_PASSWORD') }}"
+      password: "{{ env_var('POSTGRES_PASSWORD') }}"
       dbname: etf_db
       schema: analytics
       threads: 4

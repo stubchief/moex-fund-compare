@@ -1,12 +1,14 @@
-name: Deploy
+name: CI / Deploy
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 jobs:
-  deploy:
+  test:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -14,20 +16,36 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.10'
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
 
       - name: Install dependencies
-        run: pip install -q pytest requests psycopg2-binary
+        run: pip install -q -r requirements-dev.txt
 
-      - name: Run smoke tests
-        run: pytest ingestion/tests/test_smoke.py -v
-        env:
-          PYTHONPATH: ${{ github.workspace }}
+      - name: Lint with ruff
+        run: ruff check .
 
-      - name: Lint Python code
-        run: |
-          pip install -q ruff
-          ruff check .
+      - name: Unit tests (no network, no database)
+        run: pytest ingestion/tests api/tests -v
+
+  deploy:
+    # Manual only: Actions -> CI / Deploy -> Run workflow
+    if: github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-latest
+
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      TF_VAR_folder_id: ${{ secrets.YC_FOLDER_ID }}
+      TF_VAR_ssh_public_key_path: /home/runner/.ssh/id_rsa.pub
+      TF_VAR_postgres_password: ${{ secrets.TF_VAR_postgres_password }}
+      TF_VAR_airflow_admin_password: ${{ secrets.AIRFLOW_ADMIN_PASSWORD }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
@@ -36,56 +54,64 @@ jobs:
           terraform_wrapper: false
 
       - name: Write Yandex Cloud key
-        run: |
-          mkdir -p infra/terraform
-          echo '${{ secrets.YC_KEY_JSON }}' > infra/terraform/key.json
+        env:
+          YC_KEY_JSON: ${{ secrets.YC_KEY_JSON }}
+        run: printf '%s' "$YC_KEY_JSON" > infra/terraform/key.json
 
-      - name: Write SSH key
+      - name: Write SSH keys
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         run: |
           mkdir -p ~/.ssh
-          echo '${{ secrets.SSH_PRIVATE_KEY }}' > ~/.ssh/id_rsa
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
-          echo '${{ secrets.SSH_PUBLIC_KEY }}' > ~/.ssh/id_rsa.pub
+          ssh-keygen -y -f ~/.ssh/id_rsa > ~/.ssh/id_rsa.pub
 
-      - name: Terraform Init & Validate
+      - name: Terraform init & validate
         working-directory: infra/terraform
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          TF_VAR_folder_id: ${{ secrets.YC_FOLDER_ID }}
-          TF_VAR_ssh_public_key_path: ~/.ssh/id_rsa.pub
         run: |
           terraform init
           terraform validate
 
-      - name: Build Docker images
-        run: |
-          docker compose build --no-cache api
-          docker compose build --no-cache airflow-webserver
-
-      - name: Terraform Apply
+      - name: Terraform apply
         working-directory: infra/terraform
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          TF_VAR_folder_id: ${{ secrets.YC_FOLDER_ID }}
-          TF_VAR_ssh_public_key_path: ~/.ssh/id_rsa.pub
-          TF_VAR_postgres_password: ${{ secrets.TF_VAR_postgres_password }}
         run: terraform apply -auto-approve
 
       - name: Get VM IP
         id: vm_ip
         working-directory: infra/terraform
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-        run: echo "ip=$(terraform output -raw vm_external_ip)" >> $GITHUB_OUTPUT
+        run: echo "ip=$(terraform output -raw vm_external_ip)" >> "$GITHUB_OUTPUT"
 
-      - name: Redeploy application on VM
+      - name: Wait for the VM (first boot installs Docker)
         env:
           VM_IP: ${{ steps.vm_ip.outputs.ip }}
         run: |
-          ssh -o StrictHostKeyChecking=no ubuntu@$VM_IP "
+          ssh-keyscan -H "$VM_IP" >> ~/.ssh/known_hosts 2>/dev/null || true
+          for i in $(seq 1 30); do
+            if ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new "ubuntu@$VM_IP" true; then
+              break
+            fi
+            echo "SSH not ready yet ($i/30)"; sleep 10
+          done
+          ssh -o StrictHostKeyChecking=accept-new "ubuntu@$VM_IP" "cloud-init status --wait" || true
+
+      - name: Redeploy application on the VM
+        env:
+          VM_IP: ${{ steps.vm_ip.outputs.ip }}
+          POSTGRES_PASSWORD: ${{ secrets.TF_VAR_postgres_password }}
+          AIRFLOW_ADMIN_PASSWORD: ${{ secrets.AIRFLOW_ADMIN_PASSWORD }}
+        run: |
+          # Refresh the .env on the VM so it always matches the repository's variables.
+          {
+            echo "POSTGRES_USER=airflow"
+            echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD"
+            echo "POSTGRES_DB=airflow_db"
+            echo "AIRFLOW_ADMIN_USER=admin"
+            echo "AIRFLOW_ADMIN_PASSWORD=$AIRFLOW_ADMIN_PASSWORD"
+          } | ssh -o StrictHostKeyChecking=accept-new "ubuntu@$VM_IP" \
+              "umask 077 && cat > /tmp/moex-etf.env && sudo mv /tmp/moex-etf.env /opt/moex-etf/.env"
+
+          ssh -o StrictHostKeyChecking=accept-new "ubuntu@$VM_IP" "
             sudo chown -R ubuntu:ubuntu /opt/moex-etf &&
             cd /opt/moex-etf &&
             git fetch origin &&

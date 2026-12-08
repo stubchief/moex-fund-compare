@@ -50,11 +50,16 @@ resource "yandex_vpc_security_group" "etf_sg" {
   name       = "${var.vm_name}-sg"
   network_id = yandex_vpc_network.etf_network.id
 
-  ingress {
-    protocol       = "TCP"
-    description    = "SSH"
-    port           = 22
-    v4_cidr_blocks = ["0.0.0.0/0"]
+  # SSH. GitHub-hosted runners have no fixed IPs, so the default stays open;
+  # key-based auth only. Narrow it with ssh_allowed_cidrs if you deploy from elsewhere.
+  dynamic "ingress" {
+    for_each = var.ssh_allowed_cidrs
+    content {
+      protocol       = "TCP"
+      description    = "SSH"
+      port           = 22
+      v4_cidr_blocks = [ingress.value]
+    }
   }
 
   ingress {
@@ -64,11 +69,17 @@ resource "yandex_vpc_security_group" "etf_sg" {
     v4_cidr_blocks = ["0.0.0.0/0"]
   }
 
-  ingress {
-    protocol       = "TCP"
-    description    = "Airflow UI"
-    port           = 8080
-    v4_cidr_blocks = ["0.0.0.0/0"]
+  # The Airflow UI is NOT public by default (no rule at all): use an SSH tunnel,
+  #   ssh -L 8080:localhost:8080 ubuntu@<vm_external_ip>
+  # or list trusted CIDRs in airflow_allowed_cidrs.
+  dynamic "ingress" {
+    for_each = var.airflow_allowed_cidrs
+    content {
+      protocol       = "TCP"
+      description    = "Airflow UI"
+      port           = 8080
+      v4_cidr_blocks = [ingress.value]
+    }
   }
 
   egress {
@@ -113,12 +124,24 @@ resource "yandex_compute_instance" "etf_vm" {
   metadata = {
     ssh-keys = "ubuntu:${file(var.ssh_public_key_path)}"
     user-data = templatefile("${path.module}/cloud-init.yaml.tftpl", {
-      postgres_user     = var.postgres_user
-      postgres_password = var.postgres_password
-      postgres_db       = var.postgres_db
-      airflow_uid       = var.airflow_uid
-      repo_url          = var.repo_url
+      postgres_user          = var.postgres_user
+      postgres_password      = var.postgres_password
+      postgres_db            = var.postgres_db
+      airflow_admin_user     = var.airflow_admin_user
+      airflow_admin_password = var.airflow_admin_password
+      repo_url               = var.repo_url
     })
+  }
+
+  lifecycle {
+    # `image_family` always resolves to the newest image. Without this, the next
+    # `terraform apply` would plan to REPLACE the VM (and with it the Postgres
+    # volume) as soon as a new Ubuntu image appears.
+    ignore_changes = [boot_disk[0].initialize_params[0].image_id]
+
+    # Postgres data lives on this VM: refuse to destroy it by accident.
+    # To tear the project down on purpose, remove this line first.
+    prevent_destroy = true
   }
 }
 

@@ -1,5 +1,6 @@
 name: 'moex_fund_compare'
 version: '1.0.0'
+require-dbt-version: [">=1.8.0", "<1.9.0"]
 
 profile: 'dbt'
 
@@ -13,7 +14,22 @@ clean-targets:
   - "target"
   - "dbt_packages"
 
+vars:
+  # Boards whose prices are used, in priority order (keep in sync with MOEX_FUND_BOARDS).
+  # Funds traded on TQTF / TQIF until mid-2026 and trade on TQBR since then.
+  price_boards: ['TQBR', 'TQTF', 'TQIF']
+
 models:
   moex_fund_compare:
     staging:
       +materialized: view
+    mart:
+      +materialized: table
+
+seeds:
+  moex_fund_compare:
+    fund_payout_policy:
+      +column_types:
+        fund_ticker: text
+        distributes_income: boolean
+        note: text

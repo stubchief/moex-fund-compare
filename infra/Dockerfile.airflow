@@ -2,12 +2,23 @@ FROM apache/airflow:2.10.2-python3.10
 
 USER root
 
-# Required to compile psycopg2 from source (dbt-postgres dependency)
+# build-essential + libpq-dev: required to compile psycopg2 from source (dbt-postgres dependency)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
+    ca-certificates \
     libpq-dev \
+    openssl \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+# Russian Trusted Root / Sub CA: the certificate chain of iss.moex.com and cbr.ru.
+# Files from infra/certs/ (.cer / .crt / .pem, DER or PEM) are converted to PEM and installed.
+COPY infra/certs/ /tmp/certs/
+COPY infra/install-certs.sh /tmp/install-certs.sh
+RUN sed -i 's/\r$//' /tmp/install-certs.sh \
+    && bash /tmp/install-certs.sh /tmp/certs /usr/local/share/ca-certificates/russian \
+    && update-ca-certificates \
+    && rm -rf /tmp/certs /tmp/install-certs.sh
 
 USER airflow
 
@@ -17,3 +28,8 @@ ARG CONSTRAINT_URL="https://raw.githubusercontent.com/apache/airflow/constraints
 
 RUN pip install --no-cache-dir -r /opt/airflow/requirements.txt \
     --constraint "${CONSTRAINT_URL}"
+
+# `requests` uses its own certifi bundle by default; point it at the system bundle,
+# which now includes the Russian CA.
+ENV REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt

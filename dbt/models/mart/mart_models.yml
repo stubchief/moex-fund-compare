@@ -1,0 +1,26 @@
+version: 2
+
+models:
+  - name: fct_market_monthly
+    description: "Benchmark returns, inflation and key rate per complete calendar month."
+    columns:
+      - name: report_month
+        tests:
+          - not_null
+          - unique
+
+  - name: fct_fund_monthly_performance
+    description: "Monthly nominal / real return and alpha per fund (complete months only)."
+    columns:
+      - name: fund_ticker
+        tests:
+          - not_null
+          - relationships:
+              to: ref('stg_fund_info')
+              field: fund_ticker
+      - name: report_month
+        tests:
+          - not_null
+      - name: trading_days
+        tests:
+          - not_null
