@@ -81,14 +81,32 @@ variable "postgres_db" {
   default     = "airflow_db"
 }
 
-variable "airflow_uid" {
-  description = "UID for the Airflow container user (from .env TF_VAR_airflow_uid)"
-  type        = string
-  default     = "50000"
-}
-
 variable "repo_url" {
   description = "Git URL cloned onto the VM on first boot"
   type        = string
   default     = "https://github.com/stubchief/moex-fund-compare.git"
+}
+
+variable "airflow_admin_user" {
+  description = "Airflow UI admin user (from .env TF_VAR_airflow_admin_user)"
+  type        = string
+  default     = "admin"
+}
+
+variable "airflow_admin_password" {
+  description = "Airflow UI admin password (from .env TF_VAR_airflow_admin_password). No default on purpose."
+  type        = string
+  sensitive   = true
+}
+
+variable "airflow_allowed_cidrs" {
+  description = "CIDRs allowed to reach the Airflow UI (port 8080). Empty = closed, use an SSH tunnel."
+  type        = list(string)
+  default     = []
+}
+
+variable "ssh_allowed_cidrs" {
+  description = "CIDRs allowed to reach SSH (port 22). Keep 0.0.0.0/0 if GitHub-hosted runners deploy."
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
 }

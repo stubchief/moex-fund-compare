@@ -7,9 +7,8 @@
 #   3. Clones the project repo
 #   4. Starts the full stack with `docker compose up --build -d`
 #
-# This only automates the FIRST deploy. Future code changes still
-# require a manual redeploy on the VM (see README "Updating the
-# deployment") - there is no CI/CD watching the repo.
+# Later deployments are done by the GitHub Actions "Deploy" workflow, which
+# refreshes the code and the .env file over SSH.
 
 package_update: true
 
@@ -26,7 +25,8 @@ write_files:
       POSTGRES_USER=${postgres_user}
       POSTGRES_PASSWORD=${postgres_password}
       POSTGRES_DB=${postgres_db}
-      AIRFLOW_UID=${airflow_uid}
+      AIRFLOW_ADMIN_USER=${airflow_admin_user}
+      AIRFLOW_ADMIN_PASSWORD=${airflow_admin_password}
 
 runcmd:
   # --- Docker ---
@@ -41,9 +41,7 @@ runcmd:
   # --- Project ---
   - git clone ${repo_url} /opt/moex-etf
   - mv /tmp/moex-etf.env /opt/moex-etf/.env
-  - mkdir -p /opt/moex-etf/airflow/dags
   - chown -R ubuntu:ubuntu /opt/moex-etf
-  - chmod -R 777 /opt/moex-etf/dbt
 
   # --- Start the stack ---
   - cd /opt/moex-etf && docker compose up --build -d
