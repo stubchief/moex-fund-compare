@@ -2,29 +2,41 @@ version: 2
 
 models:
   - name: stg_fund_info
-    description: "Sanitized registry of MOEX funds"
+    description: "Latest registry row per fund. is_listed = present in the latest registry snapshot."
     columns:
       - name: fund_ticker
         description: "Primary key: unique identifier of the fund"
         tests:
           - not_null
-          - unique # Ensures no duplicate funds exist in staging
+          - unique
 
   - name: stg_fund_prices
-    description: "Clean daily closing prices and volumes for funds"
+    description: "One clean daily closing price per fund and day (positive close only)."
     columns:
       - name: fund_ticker
         tests:
           - not_null
-          # Foreign key test: checks if ticker exists in our fund registry
           - relationships:
               to: ref('stg_fund_info')
               field: fund_ticker
-
       - name: trade_date
         tests:
           - not_null
+      - name: close_price
+        tests:
+          - not_null
 
+  - name: stg_index_prices
+    description: "One daily close per index (IMOEX price index, MCFTR total return index)."
+    columns:
+      - name: index_ticker
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['IMOEX', 'MCFTR']
+      - name: trade_date
+        tests:
+          - not_null
       - name: close_price
         tests:
           - not_null
@@ -35,4 +47,4 @@ models:
       - name: report_month
         tests:
           - not_null
-          - unique # Ensures we have exactly one macro record per month
+          - unique
