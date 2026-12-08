@@ -21,3 +21,9 @@ infra/terraform/.terraform.lock.hcl
 infra/terraform/*.tfstate
 infra/terraform/*.tfstate.*
 infra/terraform/key.json
+# dbt
+dbt/.user.yml
+dbt/target/
+dbt/logs/
+.pytest_cache/
+.ruff_cache/
